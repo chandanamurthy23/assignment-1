@@ -1,0 +1,72 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: wisecow
+  namespace: wisecow
+  labels:
+    app: wisecow
+    app.kubernetes.io/name: wisecow
+spec:
+  replicas: 2
+  revisionHistoryLimit: 3
+  selector:
+    matchLabels:
+      app: wisecow
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  template:
+    metadata:
+      labels:
+        app: wisecow
+        app.kubernetes.io/name: wisecow
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: wisecow
+          image: ghcr.io/chandanamurthy23/assignment-1:latest
+          imagePullPolicy: Always
+          ports:
+            - name: http
+              containerPort: 4499
+              protocol: TCP
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+          readinessProbe:
+            exec:
+              command:
+                - bash
+                - -c
+                - "printf 'GET / HTTP/1.1\r\nHost: localhost\r\n\r\n' | nc -w 3 127.0.0.1 4499 | grep -q 'HTTP/1.1 200'"
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+          livenessProbe:
+            exec:
+              command:
+                - bash
+                - -c
+                - "printf 'GET / HTTP/1.1\r\nHost: localhost\r\n\r\n' | nc -w 3 127.0.0.1 4499 | grep -q 'HTTP/1.1 200'"
+            initialDelaySeconds: 15
+            periodSeconds: 20
+            timeoutSeconds: 5
+            failureThreshold: 3

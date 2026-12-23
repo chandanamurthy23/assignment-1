@@ -1,0 +1,167 @@
+name: Wisecow CI/CD Pipeline
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  pull_request:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}
+  K8S_NAMESPACE: wisecow
+  K8S_DEPLOYMENT: wisecow
+  K8S_CONTAINER: wisecow
+
+jobs:
+  lint-and-validate:
+    name: Lint scripts & validate manifests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run ShellCheck on shell scripts
+        run: |
+          shellcheck -S warning wisecow.sh scripts/generate-local-tls.sh
+
+      - name: Lint Dockerfile with Hadolint
+        uses: hadolint/hadolint-action@v3.1.0
+        with:
+          dockerfile: Dockerfile
+          ignore: DL3008
+
+      - name: Validate Kubernetes manifests with kubeconform
+        uses: docker://ghcr.io/yannh/kubeconform:v0.6.7
+        with:
+          entrypoint: /kubeconform
+          args: -strict -summary -ignore-missing-schemas -kubernetes-version 1.29.0 k8s/
+
+      - name: Run Problem Statement 2 Python tests
+        run: |
+          python3 -m unittest discover -s problem-statement-2/tests -v
+
+  build-and-push:
+    name: Build, smoke-test & push Docker image
+    needs: lint-and-validate
+    runs-on: ubuntu-latest
+    outputs:
+      image_tag: ${{ steps.meta.outputs.version }}
+      image_ref: ${{ steps.image.outputs.ref }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Normalize image name to lowercase
+        id: image
+        run: |
+          IMAGE_LOWER=$(echo "${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}" | tr '[:upper:]' '[:lower:]')
+          echo "name=${IMAGE_LOWER}" >> "$GITHUB_OUTPUT"
+          echo "ref=${IMAGE_LOWER}:${{ github.sha }}" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry (GHCR)
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker metadata (tags, labels)
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ steps.image.outputs.name }}
+          tags: |
+            type=sha,format=long,prefix=
+            type=ref,event=branch
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - name: Build local image for smoke test
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          tags: wisecow:smoke-test
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Run container smoke test
+        run: |
+          docker run -d --name wisecow-test -p 4499:4499 wisecow:smoke-test
+          trap 'docker rm -f wisecow-test >/dev/null 2>&1 || true' EXIT
+          for i in $(seq 1 15); do
+            if curl -fsS http://127.0.0.1:4499/ | grep -q '<pre>'; then
+              echo "Smoke test passed on attempt $i!"
+              curl -fsS http://127.0.0.1:4499/
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "Smoke test failed. Container logs:"
+          docker logs wisecow-test
+          exit 1
+
+      - name: Build and push Docker image to GHCR
+        if: github.event_name != 'pull_request'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  deploy:
+    name: Deploy to Kubernetes (CD)
+    needs: build-and-push
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')
+    runs-on: ubuntu-latest
+    env:
+      KUBE_CONFIG: ${{ secrets.KUBE_CONFIG }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check if KUBE_CONFIG secret is configured
+        id: check_secret
+        run: |
+          if [ -z "$KUBE_CONFIG" ]; then
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::KUBE_CONFIG secret is not set. Skipping Kubernetes deployment step."
+          else
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up kubectl
+        if: steps.check_secret.outputs.configured == 'true'
+        uses: azure/setup-kubectl@v4
+
+      - name: Configure kubeconfig
+        if: steps.check_secret.outputs.configured == 'true'
+        run: |
+          mkdir -p "$HOME/.kube"
+          echo "$KUBE_CONFIG" | base64 --decode > "$HOME/.kube/config"
+          chmod 600 "$HOME/.kube/config"
+
+      - name: Apply Kubernetes manifests & roll out new image
+        if: steps.check_secret.outputs.configured == 'true'
+        run: |
+          kubectl apply -f k8s/namespace.yaml
+          kubectl apply -f k8s/service.yaml
+          kubectl apply -f k8s/ingress-tls.yaml
+          sed -E "s|(image:[[:space:]]*).*|\1${{ needs.build-and-push.outputs.image_ref }}|" k8s/deployment.yaml | kubectl apply -f -
+          kubectl rollout status -n "$K8S_NAMESPACE" "deployment/$K8S_DEPLOYMENT" --timeout=120s

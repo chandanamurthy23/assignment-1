@@ -1,0 +1,26 @@
+# Local / Demo TLS setup using cert-manager with a self-signed Issuer.
+# Prerequisite: cert-manager installed in the cluster.
+# For production domains, use k8s/cluster-issuer.yaml (Let's Encrypt) instead.
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: wisecow-selfsigned-issuer
+  namespace: wisecow
+spec:
+  selfSigned: {}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: wisecow-tls-cert
+  namespace: wisecow
+spec:
+  secretName: wisecow-tls
+  duration: 2160h # 90 days
+  renewBefore: 360h # 15 days
+  commonName: wisecow.local
+  dnsNames:
+    - wisecow.local
+  issuerRef:
+    name: wisecow-selfsigned-issuer
+    kind: Issuer
