@@ -15,6 +15,10 @@ permissions:
   contents: read
   packages: write
 
+concurrency:
+  group: ci-cd-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   REGISTRY: ghcr.io
   IMAGE_NAME: ${{ github.repository }}
@@ -26,6 +30,7 @@ jobs:
   lint-and-validate:
     name: Lint scripts & validate manifests
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -54,6 +59,7 @@ jobs:
     name: Build, smoke-test & push Docker image
     needs: lint-and-validate
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     outputs:
       image_tag: ${{ steps.meta.outputs.version }}
       image_ref: ${{ steps.image.outputs.ref }}
@@ -99,13 +105,15 @@ jobs:
           cache-to: type=gha,mode=max
 
       - name: Run container smoke test
+        timeout-minutes: 2
         run: |
           docker run -d --name wisecow-test -p 4499:4499 wisecow:smoke-test
           trap 'docker rm -f wisecow-test >/dev/null 2>&1 || true' EXIT
           for i in $(seq 1 15); do
-            if curl -fsS http://127.0.0.1:4499/ | grep -q '<pre>'; then
+            RESPONSE=$(curl -fsS --max-time 5 http://127.0.0.1:4499/ || true)
+            if echo "$RESPONSE" | grep -q '<pre>'; then
               echo "Smoke test passed on attempt $i!"
-              curl -fsS http://127.0.0.1:4499/
+              echo "$RESPONSE"
               exit 0
             fi
             sleep 1
@@ -130,6 +138,7 @@ jobs:
     needs: build-and-push
     if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     env:
       KUBE_CONFIG: ${{ secrets.KUBE_CONFIG }}
     steps:
